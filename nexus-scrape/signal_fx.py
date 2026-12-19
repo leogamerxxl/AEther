@@ -9,8 +9,9 @@ Usage: python signal_fx.py [--dry-run]
 """
 import argparse
 import json
+import math
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -22,12 +23,54 @@ SHARP_SHIFT_PCT = 1.5
 BASELINE_DAYS = 30
 
 
+def _rate(raw):
+    """value_numeric as a positive finite float, or None for a bad row."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def _utc(raw):
+    """observed_at as an aware UTC datetime (naive = UTC), or None if unparseable."""
+    if isinstance(raw, datetime):
+        dt = raw
+    else:
+        try:
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def daily_points(rows):
+    """Valid rows as [(row, rate)], newest first, one per UTC calendar date
+    (the newest row of that date). Bad values and timestamps are dropped."""
+    valid = []
+    for r in rows:
+        rate, ts = _rate(r.get("value_numeric")), _utc(r.get("observed_at"))
+        if rate is not None and ts is not None:
+            valid.append((ts, str(r.get("id")), r, rate))
+    valid.sort(key=lambda t: t[:2], reverse=True)  # id breaks timestamp ties -> order-independent
+    points, seen = [], set()
+    for ts, _, r, rate in valid:
+        if ts.date() not in seen:
+            seen.add(ts.date())
+            points.append((r, rate))
+    return points
+
+
 def build_fx_object(rows, now_iso, expires_iso):
-    """rows: [{id, value_numeric, observed_at}] newest first. Returns [] if <2 points."""
-    if len(rows) < 2:
+    """rows: [{id, value_numeric, observed_at}] in any order. Returns [] if <2 valid dates."""
+    points = daily_points(rows)
+    if len(points) < 2:
         return []
-    latest = float(rows[0]["value_numeric"])
-    base_vals = [float(r["value_numeric"]) for r in rows[1:]]
+    used = [r for r, _ in points]
+    latest = points[0][1]
+    base_vals = [rate for _, rate in points[1:]]
     baseline = sum(base_vals) / len(base_vals)
     shift_pct = round((latest - baseline) / baseline * 100, 2)
     sharp = abs(shift_pct) >= SHARP_SHIFT_PCT
@@ -48,9 +91,9 @@ def build_fx_object(rows, now_iso, expires_iso):
         "severity": "medium" if sharp else "info",
         "confidence": round(FX_CONFIDENCE * 0.9, 4),
         "evidence": [{"source_id": SOURCE_BNR,
-                      "observation_ids": [r["id"] for r in rows],
-                      "observed_at": str(rows[0]["observed_at"]),
-                      "coverage": len(rows)}],
+                      "observation_ids": [r.get("id") for r in used],
+                      "observed_at": str(used[0]["observed_at"]),
+                      "coverage": len(used)}],
         "causal_hypothesis": causal,
         "forecast_impact": None,
         "recommended_actions": [],
